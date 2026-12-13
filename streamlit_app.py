@@ -1,4 +1,5 @@
 import base64
+import hmac
 import io
 import os
 import re
@@ -11,20 +12,132 @@ from openai import OpenAI
 from PIL import Image
 import streamlit as st
 
-st.set_page_config(page_title="จัดการ PDF และรูปภาพ", page_icon="📄", layout="centered")
+st.set_page_config(
+    page_title="จัดการ PDF และรูปภาพ",
+    page_icon="📄",
+    layout="centered",
+    initial_sidebar_state="collapsed",
+)
 
 # ==============================================================================
-# 🔑 ระบบดึง Typhoon API Key อัตโนมัติ (รองรับทั้ง Streamlit Secrets และกรอกหน้าเว็บ)
+# 📱 Custom CSS สำหรับปรับแต่งหน้าตาให้ใช้งานบนจอมือถือได้สะดวกขึ้น (Mobile-Friendly UI)
 # ==============================================================================
-def get_saved_api_key():
-    # 1. ดึงจาก Streamlit Cloud Secrets (สำหรับ Deploy ออนไลน์ 24 ชม.)
+st.markdown(
+    """
+    <style>
+    .block-container {
+        padding-top: 1.2rem !important;
+        padding-bottom: 2rem !important;
+        padding-left: 1rem !important;
+        padding-right: 1rem !important;
+    }
+
+    h1 {
+        font-size: 1.55rem !important;
+        line-height: 1.3 !important;
+        margin-bottom: 0.5rem !important;
+    }
+    h2, h3 {
+        font-size: 1.2rem !important;
+        line-height: 1.35 !important;
+    }
+
+    .stButton > button, .stDownloadButton > button {
+        width: 100% !important;
+        min-height: 48px !important;
+        font-size: 1rem !important;
+        font-weight: 600 !important;
+        border-radius: 10px !important;
+        margin-top: 0.25rem !important;
+        margin-bottom: 0.25rem !important;
+    }
+
+    .stTabs [data-baseweb="tab-list"] {
+        gap: 6px;
+    }
+    .stTabs [data-baseweb="tab"] {
+        flex: 1;
+        justify-content: center;
+        padding: 10px 8px !important;
+        font-size: 0.95rem !important;
+        font-weight: 600 !important;
+        border-radius: 8px 8px 0 0 !important;
+    }
+
+    [data-testid="stFileUploader"] section {
+        padding: 1rem !important;
+        border-radius: 12px !important;
+    }
+
+    @media (max-width: 640px) {
+        [data-testid="column"] {
+            width: 100% !important;
+            flex: 1 1 100% !important;
+            min-width: 100% !important;
+        }
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+
+# ==============================================================================
+# 🔒 ระบบตรวจสอบรหัสผ่านเข้าใช้งานเว็บแอป (App Password Protection)
+# ==============================================================================
+def get_app_password():
     try:
-        if "TYPHOON_API_KEY" in st.secrets:
-            return st.secrets["TYPHOON_API_KEY"]
+        if "APP_PASSWORD" in st.secrets:
+            val = str(st.secrets["APP_PASSWORD"]).strip()
+            if val:
+                return val
     except Exception:
         pass
-    # 2. ดึงจาก Environment Variable (เผื่อรันบนเซิร์ฟเวอร์อื่น)
-    return os.environ.get("TYPHOON_API_KEY", "")
+    return os.environ.get("APP_PASSWORD", "").strip()
+
+
+def check_password():
+    """ตรวจสอบรหัสผ่านก่อนเข้าถึงหน้าใช้งานหลัก (หากไม่ได้ตั้ง APP_PASSWORD ไว้จะเปิดให้เข้าทันที)"""
+    expected_password = get_app_password()
+    if not expected_password:
+        return True
+
+    if st.session_state.get("password_correct", False):
+        return True
+
+    st.title("🔒 เข้าสู่ระบบ")
+    st.caption("กรุณากรอกรหัสผ่านเพื่อเข้าใช้งานแอปแปลงไฟล์ PDF ⇄ รูปภาพ")
+
+    with st.form("login_form"):
+        entered_pw = st.text_input("รหัสผ่านเข้าใช้งาน", type="password")
+        submitted = st.form_submit_button("🔓 เข้าสู่ระบบ", type="primary")
+
+        if submitted:
+            if hmac.compare_digest(entered_pw, expected_password):
+                st.session_state["password_correct"] = True
+                st.rerun()
+            else:
+                st.error("❌ รหัสผ่านไม่ถูกต้อง กรุณาลองใหม่อีกครั้ง")
+
+    return False
+
+
+if not check_password():
+    st.stop()
+
+
+# ==============================================================================
+# 🔑 ระบบดึง Typhoon API Key อัตโนมัติ (ซ่อนช่องกรอกหากตั้งค่าไว้แล้ว)
+# ==============================================================================
+def get_saved_api_key():
+    try:
+        if "TYPHOON_API_KEY" in st.secrets:
+            val = str(st.secrets["TYPHOON_API_KEY"]).strip()
+            if val:
+                return val
+    except Exception:
+        pass
+    return os.environ.get("TYPHOON_API_KEY", "").strip()
 
 
 if "img_uploader_key" not in st.session_state:
@@ -35,7 +148,14 @@ def clear_uploaded_images():
     st.session_state["img_uploader_key"] += 1
 
 
-st.title("📄 แปลงไฟล์ PDF ⇄ รูปภาพ (Typhoon OCR)")
+st.title("📄 PDF ⇄ รูปภาพ (Typhoon OCR)")
+
+# แสดงปุ่มออกจากระบบเฉพาะตอนที่เปิดใช้งานระบบรหัสผ่าน
+if get_app_password():
+    with st.expander("👤 สถานะการเข้าสู่ระบบ", expanded=False):
+        if st.button("🚪 ออกจากระบบ (Lock App)"):
+            st.session_state["password_correct"] = False
+            st.rerun()
 
 # ==========================================
 # จัดการฟอนต์ภาษาไทยสำหรับฝังใน PDF (รองรับ Linux บน Cloud)
@@ -205,17 +325,17 @@ def create_word_doc_bytes(extracted_texts):
     return docx_buffer.getvalue()
 
 
-tab1, tab2 = st.tabs(["🖼️ PDF เป็น รูปภาพ", "📑 รูปภาพ เป็น PDF / Word (Typhoon OCR)"])
+tab1, tab2 = st.tabs(["🖼️ PDF → รูปภาพ", "📑 รูปภาพ → PDF/Word"])
 
 # ==========================================
 # แท็บที่ 1: แปลง PDF เป็น รูปภาพ
 # ==========================================
 with tab1:
     st.subheader("แปลงไฟล์ PDF เป็นรูปภาพ")
-    st.write("อัปโหลดไฟล์ PDF และเลือกช่วงหน้าที่ต้องการแปลง (รองรับไฟล์ติดรหัสผ่าน)")
+    st.caption("รองรับไฟล์ติดรหัสผ่าน และเลือกช่วงหน้าได้")
 
     uploaded_pdf = st.file_uploader(
-        "เลือกไฟล์ PDF", type=["pdf"], key="pdf_uploader"
+        "แตะเพื่อเลือกไฟล์ PDF", type=["pdf"], key="pdf_uploader"
     )
 
     if uploaded_pdf is not None:
@@ -227,7 +347,7 @@ with tab1:
             is_unlocked = False
             st.warning("🔒 ไฟล์ PDF นี้มีการป้องกันด้วยรหัสผ่าน")
             password = st.text_input(
-                "กรุณากรอกรหัสผ่านเพื่อปลดล็อกไฟล์", type="password"
+                "กรอกรหัสผ่านเพื่อปลดล็อก", type="password"
             )
 
             if password:
@@ -235,7 +355,7 @@ with tab1:
                     st.success("🔓 ปลดล็อกไฟล์สำเร็จ!")
                     is_unlocked = True
                 else:
-                    st.error("❌ รหัสผ่านไม่ถูกต้อง กรุณาลองใหม่อีกครั้ง")
+                    st.error("❌ รหัสผ่านไม่ถูกต้อง กรุณาลองใหม่")
 
         if is_unlocked:
             total_pages = len(doc)
@@ -254,7 +374,9 @@ with tab1:
                 )
 
             page_option = st.radio(
-                "เลือกหน้าที่ต้องการแปลง", ["แปลงทุกหน้า", "ระบุเลขหน้าเอง"]
+                "เลือกหน้าที่ต้องการแปลง",
+                ["แปลงทุกหน้า", "ระบุเลขหน้าเอง"],
+                horizontal=True,
             )
 
             selected_pages = list(range(total_pages))
@@ -265,7 +387,7 @@ with tab1:
                 )
                 selected_pages = parse_page_ranges(page_input, total_pages)
                 st.caption(
-                    f"หน้าที่เลือกจะถูกแปลง: {[p + 1 for p in selected_pages]} (รวม {len(selected_pages)} หน้า)"
+                    f"หน้าที่เลือก: {[p + 1 for p in selected_pages]} (รวม {len(selected_pages)} หน้า)"
                 )
 
             if st.button("🚀 เริ่มแปลง PDF เป็นรูปภาพ", type="primary"):
@@ -310,58 +432,60 @@ with tab1:
                         )
                     else:
                         st.download_button(
-                            label=f"⬇️ ดาวน์โหลดทั้งหมดเป็นไฟล์ ZIP ({len(selected_pages)} รูป)",
+                            label=f"⬇️ ดาวน์โหลดไฟล์ ZIP ({len(selected_pages)} รูป)",
                             data=zip_buffer.getvalue(),
                             file_name="converted_images.zip",
                             mime="application/zip",
                         )
 
-                    st.subheader("ตัวอย่างรูปภาพที่แปลงแล้ว (สูงสุด 3 หน้าแรก)")
-                    cols = st.columns(len(preview_images))
-                    for col, (fname, fbytes) in zip(cols, preview_images):
-                        with col:
-                            st.image(fbytes, caption=fname, use_container_width=True)
+                    st.subheader("ตัวอย่างรูปภาพ (สูงสุด 3 หน้าแรก)")
+                    for fname, fbytes in preview_images:
+                        st.image(fbytes, caption=fname, use_container_width=True)
 
 # ==========================================
 # แท็บที่ 2: แปลง รูปภาพ เป็น PDF / Word (Typhoon OCR)
 # ==========================================
 with tab2:
-    st.subheader("รวมรูปภาพเป็นไฟล์ PDF / Word ด้วย Typhoon OCR")
-    st.write("อ่านภาษาไทยแม่นยำสูง เรียงหน้าตามชื่อไฟล์ และส่งออกเป็น PDF, Word (.docx) หรือ .txt")
+    st.subheader("รวมรูปภาพเป็น PDF / Word")
+    st.caption("อ่านภาษาไทยด้วย Typhoon OCR และเรียงหน้าตามชื่อไฟล์")
 
     saved_key = get_saved_api_key()
-    with st.expander("⚙️ ตั้งค่าการเชื่อมต่อ Typhoon OCR", expanded=not bool(saved_key)):
-        api_key = st.text_input(
-            "Typhoon API Key (ดึงจาก Streamlit Secrets อัตโนมัติหากตั้งค่าไว้แล้ว)",
-            value=saved_key,
-            type="password",
-        )
-        base_url = "https://api.opentyphoon.ai/v1"
-        model_name = st.selectbox(
-            "เลือกโมเดล", ["typhoon-ocr", "typhoon-ocr-v2"], index=0
-        )
+    base_url = "https://api.opentyphoon.ai/v1"
+
+    if saved_key:
+        api_key = saved_key
+        with st.expander("⚙️ ตั้งค่าโมเดล Typhoon OCR", expanded=False):
+            model_name = st.selectbox(
+                "เลือกโมเดล", ["typhoon-ocr", "typhoon-ocr-v2"], index=0
+            )
+    else:
+        with st.expander("⚙️ ตั้งค่า Typhoon OCR", expanded=True):
+            api_key = st.text_input(
+                "Typhoon API Key",
+                value="",
+                type="password",
+            )
+            model_name = st.selectbox(
+                "เลือกโมเดล", ["typhoon-ocr", "typhoon-ocr-v2"], index=0
+            )
 
     uploaded_images = st.file_uploader(
-        "เลือกรูปภาพ (เลือกได้หลายไฟล์พร้อมกัน)",
+        "แตะเพื่อเลือกรูปภาพ (เลือกได้หลายรูป)",
         type=["png", "jpg", "jpeg", "webp"],
         accept_multiple_files=True,
         key=f"img_uploader_{st.session_state['img_uploader_key']}",
     )
 
     if uploaded_images:
-        col_info, col_clear = st.columns([3, 1.5])
-        with col_info:
-            st.info(f"จำนวนรูปภาพที่เลือกทั้งหมด: **{len(uploaded_images)}** ไฟล์")
-        with col_clear:
-            st.button(
-                "🗑️ ยกเลิกการเลือกรูปภาพทั้งหมด",
-                on_click=clear_uploaded_images,
-                use_container_width=True,
-            )
+        st.info(f"เลือกรูปภาพแล้วทั้งหมด: **{len(uploaded_images)}** ไฟล์")
+        st.button(
+            "🗑️ ยกเลิกการเลือกรูปภาพทั้งหมด",
+            on_click=clear_uploaded_images,
+        )
 
         sort_order = st.radio(
-            "รูปแบบการเรียงลำดับหน้า",
-            ["เรียงตามชื่อไฟล์ (A → Z / 1 → 9)", "เรียงย้อนกลับ (Z → A / 9 → 1)"],
+            "การเรียงลำดับหน้า",
+            ["เรียงตามชื่อ (A → Z)", "เรียงย้อนกลับ (Z → A)"],
             horizontal=True,
         )
 
@@ -372,17 +496,17 @@ with tab2:
             reverse=reverse_flag,
         )
 
-        with st.expander("📋 ตรวจสอบลำดับหน้าตามชื่อไฟล์", expanded=True):
+        with st.expander("📋 ตรวจสอบลำดับหน้า", expanded=False):
             for idx, img_file in enumerate(sorted_images, start=1):
-                st.write(f"**หน้าที่ {idx}:** `{img_file.name}`")
+                st.write(f"**หน้า {idx}:** `{img_file.name}`")
 
         enable_ocr = st.checkbox(
-            "🔍 เปิดใช้งาน Typhoon OCR ภาษาไทย (อ่านข้อความเพื่อฝังลง PDF และสร้างไฟล์ Word / TXT)",
+            "🔍 เปิดใช้งาน Typhoon OCR ภาษาไทย (ค้นหาข้อความได้ + สร้างไฟล์ Word/TXT)",
             value=True,
         )
 
         output_base_name = st.text_input(
-            "ตั้งชื่อไฟล์ผลลัพธ์ (ไม่ต้องใส่นามสกุล)", value="typhoon_thai_doc"
+            "ตั้งชื่อไฟล์ผลลัพธ์", value="typhoon_thai_doc"
         )
         clean_base_name = re.sub(
             r"\.(pdf|docx|txt)$", "", output_base_name.strip(), flags=re.IGNORECASE
@@ -393,7 +517,7 @@ with tab2:
         if st.button("🚀 เริ่มประมวลผลและสร้างไฟล์", type="primary"):
             if enable_ocr and not api_key:
                 st.error(
-                    "⚠️ กรุณากรอก Typhoon API Key ในเมนูตั้งค่าด้านบน หรือตั้งค่าใน Streamlit Secrets"
+                    "⚠️ กรุณากรอก Typhoon API Key ในเมนูตั้งค่าด้านบน"
                 )
             else:
                 thai_font = ensure_thai_font() if enable_ocr else None
@@ -449,34 +573,27 @@ with tab2:
                     ]
                     txt_bytes = "\n\n".join(full_text_export).encode("utf-8")
 
-                    col_dl1, col_dl2, col_dl3 = st.columns(3)
-                    with col_dl1:
-                        st.download_button(
-                            label="📕 ดาวน์โหลด PDF",
-                            data=pdf_output_bytes,
-                            file_name=f"{clean_base_name}.pdf",
-                            mime="application/pdf",
-                            use_container_width=True,
-                        )
-                    with col_dl2:
-                        st.download_button(
-                            label="📘 ดาวน์โหลด Word (.docx)",
-                            data=docx_bytes,
-                            file_name=f"{clean_base_name}.docx",
-                            mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                            use_container_width=True,
-                        )
-                    with col_dl3:
-                        st.download_button(
-                            label="📄 ดาวน์โหลด Text (.txt)",
-                            data=txt_bytes,
-                            file_name=f"{clean_base_name}.txt",
-                            mime="text/plain",
-                            use_container_width=True,
-                        )
+                    st.download_button(
+                        label="📕 ดาวน์โหลดไฟล์ PDF (ค้นหาข้อความได้)",
+                        data=pdf_output_bytes,
+                        file_name=f"{clean_base_name}.pdf",
+                        mime="application/pdf",
+                    )
+                    st.download_button(
+                        label="📘 ดาวน์โหลดไฟล์ Word (.docx)",
+                        data=docx_bytes,
+                        file_name=f"{clean_base_name}.docx",
+                        mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    )
+                    st.download_button(
+                        label="📄 ดาวน์โหลดไฟล์ Text (.txt)",
+                        data=txt_bytes,
+                        file_name=f"{clean_base_name}.txt",
+                        mime="text/plain",
+                    )
 
                     with st.expander(
-                        "📝 ตรวจสอบข้อความภาษาไทยที่ Typhoon OCR อ่านได้", expanded=True
+                        "📝 ตรวจสอบข้อความภาษาไทยที่อ่านได้", expanded=True
                     ):
                         for page_num, text in extracted_texts:
                             st.markdown(f"**--- หน้าที่ {page_num} ---**")
