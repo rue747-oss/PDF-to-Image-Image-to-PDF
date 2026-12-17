@@ -517,7 +517,6 @@ with tab2:
                 extracted_texts = []
 
                 for idx, (fname, raw_bytes, ext) in enumerate(raw_images_list):
-                    # หากเปิด fast_resize ใช้ภาพที่ปรับขนาดแล้วใน PDF ด้วยเพื่อให้ไฟล์เล็กและโหลดเร็ว
                     pdf_img_bytes = (
                         ocr_tasks[idx][2] if (enable_ocr and fast_resize) else raw_bytes
                     )
@@ -551,7 +550,6 @@ with tab2:
 
                     out_doc.insert_pdf(page_doc)
 
-                # ใช้ deflate=True (ตัด garbage=4 ออกเพื่อลดเวลาบีบอัด PDF ลง 3-4 เท่า)
                 pdf_output_bytes = out_doc.tobytes(deflate=True)
                 out_doc.close()
 
@@ -559,11 +557,8 @@ with tab2:
                 txt_bytes = None
                 if enable_ocr and extracted_texts:
                     docx_bytes = create_word_document(extracted_texts)
-                    full_txt = "
-
-".join(
-                        [f"=== หน้าที่ {p} ===
-{t}" for p, t in extracted_texts]
+                    full_txt = "\n\n".join(
+                        [f"=== หน้าที่ {p} ===\n{t}" for p, t in extracted_texts]
                     )
                     txt_bytes = full_txt.encode("utf-8-sig")
 
