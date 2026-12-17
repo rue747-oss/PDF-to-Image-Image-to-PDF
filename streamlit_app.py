@@ -16,7 +16,7 @@ from docx.shared import Pt
 import streamlit as st
 
 # ==========================================
-# ตั้งค่าหน้าเว็บ (รองรับมือถือเต็มหน้าจอ)
+# ตั้งค่าหน้าเว็บ (รองรับมือถือและคอมพิวเตอร์เต็มหน้าจอ)
 # ==========================================
 st.set_page_config(
     page_title="จัดการ PDF และรูปภาพ",
@@ -26,7 +26,7 @@ st.set_page_config(
 )
 
 # ==========================================
-# ระบบล็อกหน้าเว็บด้วยรหัสผ่าน (APP_PASSWORD)
+# ระบบล็อกหน้าเว็บด้วยรหัสผ่าน (ทำงานเฉพาะเมื่อตั้งค่า APP_PASSWORD)
 # ==========================================
 def get_secret_value(key_name, default=""):
     try:
@@ -75,7 +75,7 @@ if APP_PASSWORD:
         st.stop()
 
 # ==========================================
-# ปรับแต่ง CSS ให้เหมาะกับหน้าจอมือถือ (Touch-Friendly)
+# ปรับแต่ง CSS ให้เหมาะกับหน้าจอมือถือและคอมพิวเตอร์
 # ==========================================
 st.markdown(
     """
@@ -142,7 +142,7 @@ if APP_PASSWORD:
             st.session_state["authenticated"] = False
             st.rerun()
 else:
-    st.title("📄 PDF ⇄ รูปภาพ (Typhoon OCR)")
+    st.title("📄 PDF ⇄ รูปภาพ (Cloud & Local)")
 
 # ==========================================
 # ตัวควบคุม Rate Limit (ป้องกัน Error 429)
@@ -210,7 +210,7 @@ def get_thai_font_path():
     return None
 
 def optimize_image_for_ocr(img_bytes, max_side=1600):
-    """ย่อขนาดภาพถ่ายความละเอียดสูงให้พอเหมาะสำหรับ OCR (ลดขนาดไฟล์อัปโหลด 5-10 เท่า)"""
+    """ย่อขนาดภาพถ่ายความละเอียดสูงให้พอเหมาะสำหรับ OCR"""
     img = Image.open(io.BytesIO(img_bytes))
     if img.mode in ("RGBA", "P"):
         bg = Image.new("RGB", img.size, (255, 255, 255))
@@ -232,13 +232,13 @@ def optimize_image_for_ocr(img_bytes, max_side=1600):
     return buf.getvalue()
 
 def typhoon_ocr_worker(task_data):
-    """ฟังก์ชันย่อยสำหรับรัน OCR พร้อมระบบ Rate Limiter และ Auto-Retry เมื่อเจอ Error 429"""
-    idx, filename, ocr_img_bytes, api_key, model_name, rate_limiter = task_data
+    """รัน OCR รองรับทั้ง Typhoon Cloud API และ Local Ollama Server"""
+    idx, filename, ocr_img_bytes, api_key, base_url, model_name, rate_limiter = task_data
     client = OpenAI(
-        api_key=api_key,
-        base_url="https://api.opentyphoon.ai/v1",
-        timeout=60.0,
-        max_retries=0,  # จัดการ Retry เองเพื่อให้ควบคุมเวลาหน่วงได้แม่นยำ
+        api_key=api_key if api_key else "ollama",
+        base_url=base_url,
+        timeout=120.0,
+        max_retries=0,
     )
     b64_img = base64.b64encode(ocr_img_bytes).decode("utf-8")
     prompt_text = (
@@ -276,7 +276,6 @@ def typhoon_ocr_worker(task_data):
         except Exception as e:
             last_error = e
             err_str = str(e)
-            # หากติด Rate Limit (429) หรือ Server Busy (502/503/504) ให้พักรอแล้วลองใหม่
             if any(code in err_str for code in ("429", "rate_limit", "502", "503", "504", "timeout")):
                 wait_sec = min(65.0, (12.0 * (attempt + 1)) + random.uniform(1.0, 4.0))
                 time.sleep(wait_sec)
@@ -419,36 +418,64 @@ with tab1:
                 st.image(fbytes, caption=fname, use_container_width=True)
 
 # ------------------------------------------
-# แท็บที่ 2: แปลง รูปภาพ เป็น PDF / Word (Typhoon OCR แบบความเร็วสูง + กัน 429)
+# แท็บที่ 2: แปลง รูปภาพ เป็น PDF / Word (รองรับทั้ง Cloud และ Local Ollama)
 # ------------------------------------------
 with tab2:
     st.subheader("รวมรูปภาพเป็น PDF / Word")
 
-    with st.expander("⚙️ ตั้งค่าโมเดลและความเร็ว", expanded=not bool(SAVED_API_KEY)):
-        if SAVED_API_KEY:
-            active_api_key = SAVED_API_KEY
-        else:
-            active_api_key = st.text_input(
-                "Typhoon API Key (รับฟรีที่ opentyphoon.ai)",
-                value="",
-                type="password",
+    with st.expander("⚙️ ตั้งค่าโหมดการทำงาน (Cloud / Local)", expanded=True):
+        ocr_engine_mode = st.radio(
+            "เลือกรูปแบบการประมวลผล OCR",
+            [
+                "Typhoon Cloud API (ออนไลน์)",
+                "Local Ollama บนเครื่องนี้ (ออฟไลน์ 100% / ไม่จำกัดหน้า)",
+            ],
+        )
+
+        if ocr_engine_mode.startswith("Typhoon Cloud"):
+            base_url = "https://api.opentyphoon.ai/v1"
+            if SAVED_API_KEY:
+                active_api_key = SAVED_API_KEY
+            else:
+                active_api_key = st.text_input(
+                    "Typhoon API Key (รับฟรีที่ opentyphoon.ai)",
+                    value="",
+                    type="password",
+                )
+            model_name = st.selectbox("เลือกโมเดล OCR", ["typhoon-ocr", "typhoon-ocr-v2"])
+            rpm_limit = st.slider(
+                "โควตาความเร็วสูงสุด (หน้าต่อนาที / RPM)",
+                min_value=5,
+                max_value=60,
+                value=18,
+                help="Free API จำกัด 20 ครั้ง/นาที",
             )
-        model_name = st.selectbox("เลือกโมเดล OCR", ["typhoon-ocr", "typhoon-ocr-v2"])
-        rpm_limit = st.slider(
-            "โควตาความเร็วสูงสุด (หน้าต่อนาที / RPM)",
-            min_value=5,
-            max_value=60,
-            value=18,
-            help="บัญชี Free API ของ Typhoon จำกัดที่ 20 ครั้ง/นาที (ตั้งไว้ 18 เพื่อป้องกัน Error 429 และระบบจะลองใหม่ให้อัตโนมัติหากติดลิมิต)",
-        )
-        max_workers = st.slider(
-            "จำนวนหน้าที่ส่งพร้อมกัน",
-            min_value=1,
-            max_value=5,
-            value=3,
-        )
+            max_workers = st.slider(
+                "จำนวนหน้าที่ส่งพร้อมกัน",
+                min_value=1,
+                max_value=5,
+                value=3,
+            )
+            use_rate_limiter = True
+        else:
+            base_url = st.text_input(
+                "Local Ollama Server URL", value="http://localhost:11434/v1"
+            )
+            active_api_key = "ollama"
+            model_name = st.text_input(
+                "ชื่อโมเดลใน Ollama", value="scb10x/typhoon-ocr1.5-3b:latest"
+            )
+            rpm_limit = 999
+            max_workers = st.slider(
+                "จำนวนหน้าที่ประมวลผลพร้อมกัน (ขึ้นอยู่กับความแรงการ์ดจอ/CPU)",
+                min_value=1,
+                max_value=4,
+                value=1,
+            )
+            use_rate_limiter = False
+
         fast_resize = st.checkbox(
-            "⚡ บีบอัดขนาดภาพอัตโนมัติก่อนส่งอ่าน (ช่วยให้มือถืออัปโหลดเร็วขึ้น 5 เท่า)",
+            "⚡ บีบอัดขนาดภาพอัตโนมัติก่อนส่งอ่าน (ช่วยให้เร็วขึ้น)",
             value=True,
         )
 
@@ -496,18 +523,21 @@ with tab2:
             clean_base = "typhoon_thai_doc"
 
         if st.button("🚀 เริ่มแปลงไฟล์", type="primary"):
-            if enable_ocr and not active_api_key.strip():
+            if (
+                enable_ocr
+                and ocr_engine_mode.startswith("Typhoon Cloud")
+                and not active_api_key.strip()
+            ):
                 st.error("⚠️ กรุณาตั้งค่า Typhoon API Key ก่อนเริ่มทำงาน")
             else:
                 total_imgs = len(sorted_images)
                 progress_bar = st.progress(0)
                 status_text = st.empty()
 
-                # 1. เตรียมข้อมูลภาพทั้งหมด
                 status_text.text("⏳ กำลังเตรียมไฟล์รูปภาพ...")
                 raw_images_list = []
                 ocr_tasks = []
-                limiter = RateLimiter(max_per_minute=rpm_limit)
+                limiter = RateLimiter(max_per_minute=rpm_limit) if use_rate_limiter else None
 
                 for idx, img_file in enumerate(sorted_images):
                     img_file.seek(0)
@@ -527,18 +557,16 @@ with tab2:
                                 img_file.name,
                                 processed_bytes,
                                 active_api_key.strip(),
-                                model_name,
+                                base_url.strip(),
+                                model_name.strip(),
                                 limiter,
                             )
                         )
 
-                # 2. รัน Typhoon OCR แบบขนานพร้อมตัวคุมจังหวะ Rate Limiter และ Auto-Retry
                 ocr_results = [""] * total_imgs
                 if enable_ocr and ocr_tasks:
                     completed_count = 0
-                    status_text.text(
-                        f"⚡ กำลังอ่านข้อความ (0/{total_imgs} หน้า) — ระบบคุมความเร็วอัตโนมัติป้องกัน Error 429..."
-                    )
+                    status_text.text(f"⚡ กำลังอ่านข้อความ (0/{total_imgs} หน้า)...")
                     with ThreadPoolExecutor(max_workers=max_workers) as executor:
                         futures = [
                             executor.submit(typhoon_ocr_worker, task)
@@ -557,7 +585,6 @@ with tab2:
                                 f"⚡ อ่านข้อความเสร็จแล้ว {completed_count}/{total_imgs} หน้า..."
                             )
 
-                # 3. ประกอบหน้า PDF และฝังชั้นข้อความภาษาไทย
                 status_text.text("📑 กำลังประกอบไฟล์ PDF และ Word...")
                 out_doc = fitz.open()
                 thai_font = get_thai_font_path()
