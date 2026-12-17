@@ -3,7 +3,10 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import hmac
 import io
 import os
+import random
 import re
+import threading
+import time
 import zipfile
 import fitz  # PyMuPDF
 from PIL import Image
@@ -142,6 +145,24 @@ else:
     st.title("📄 PDF ⇄ รูปภาพ (Typhoon OCR)")
 
 # ==========================================
+# ตัวควบคุม Rate Limit (ป้องกัน Error 429)
+# ==========================================
+class RateLimiter:
+    """ควบคุมจังหวะการยิง API ไม่ให้เกินโควตาต่อนาที"""
+    def __init__(self, max_per_minute=18):
+        self.min_interval = 60.0 / max(1, max_per_minute)
+        self.lock = threading.Lock()
+        self.last_call = 0.0
+
+    def wait(self):
+        with self.lock:
+            now = time.monotonic()
+            elapsed = now - self.last_call
+            if elapsed < self.min_interval:
+                time.sleep(self.min_interval - elapsed)
+            self.last_call = time.monotonic()
+
+# ==========================================
 # ฟังก์ชันช่วยเหลือ (Helper Functions)
 # ==========================================
 def parse_page_ranges(range_str, max_pages):
@@ -211,40 +232,58 @@ def optimize_image_for_ocr(img_bytes, max_side=1600):
     return buf.getvalue()
 
 def typhoon_ocr_worker(task_data):
-    """ฟังก์ชันย่อยสำหรับรัน OCR แบบขนาน (Parallel)"""
-    idx, filename, ocr_img_bytes, api_key, model_name = task_data
-    try:
-        client = OpenAI(
-            api_key=api_key,
-            base_url="https://api.opentyphoon.ai/v1",
-            timeout=60.0,
-        )
-        b64_img = base64.b64encode(ocr_img_bytes).decode("utf-8")
-        prompt_text = (
-            "Extract all text from this document image accurately in reading order. "
-            "Preserve Thai and English characters, numbers, and line breaks. "
-            "Return only the extracted text without explanations or markdown code fences."
-        )
-        response = client.chat.completions.create(
-            model=model_name,
-            messages=[
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": prompt_text},
-                        {
-                            "type": "image_url",
-                            "image_url": {"url": f"data:image/jpeg;base64,{b64_img}"},
-                        },
-                    ],
-                }
-            ],
-            max_tokens=4096,
-            temperature=0.0,
-        )
-        return idx, response.choices[0].message.content.strip(), None
-    except Exception as e:
-        return idx, "", f"หน้าที่ {idx + 1} ({filename}): {e}"
+    """ฟังก์ชันย่อยสำหรับรัน OCR พร้อมระบบ Rate Limiter และ Auto-Retry เมื่อเจอ Error 429"""
+    idx, filename, ocr_img_bytes, api_key, model_name, rate_limiter = task_data
+    client = OpenAI(
+        api_key=api_key,
+        base_url="https://api.opentyphoon.ai/v1",
+        timeout=60.0,
+        max_retries=0,  # จัดการ Retry เองเพื่อให้ควบคุมเวลาหน่วงได้แม่นยำ
+    )
+    b64_img = base64.b64encode(ocr_img_bytes).decode("utf-8")
+    prompt_text = (
+        "Extract all text from this document image accurately in reading order. "
+        "Preserve Thai and English characters, numbers, and line breaks. "
+        "Return only the extracted text without explanations or markdown code fences."
+    )
+
+    max_attempts = 6
+    last_error = None
+
+    for attempt in range(max_attempts):
+        if rate_limiter is not None:
+            rate_limiter.wait()
+
+        try:
+            response = client.chat.completions.create(
+                model=model_name,
+                messages=[
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": prompt_text},
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": f"data:image/jpeg;base64,{b64_img}"},
+                            },
+                        ],
+                    }
+                ],
+                max_tokens=4096,
+                temperature=0.0,
+            )
+            return idx, response.choices[0].message.content.strip(), None
+        except Exception as e:
+            last_error = e
+            err_str = str(e)
+            # หากติด Rate Limit (429) หรือ Server Busy (502/503/504) ให้พักรอแล้วลองใหม่
+            if any(code in err_str for code in ("429", "rate_limit", "502", "503", "504", "timeout")):
+                wait_sec = min(65.0, (12.0 * (attempt + 1)) + random.uniform(1.0, 4.0))
+                time.sleep(wait_sec)
+            else:
+                break
+
+    return idx, "", f"หน้าที่ {idx + 1} ({filename}): {last_error}"
 
 def create_word_document(extracted_texts):
     doc = Document()
@@ -380,7 +419,7 @@ with tab1:
                 st.image(fbytes, caption=fname, use_container_width=True)
 
 # ------------------------------------------
-# แท็บที่ 2: แปลง รูปภาพ เป็น PDF / Word (Typhoon OCR แบบความเร็วสูง)
+# แท็บที่ 2: แปลง รูปภาพ เป็น PDF / Word (Typhoon OCR แบบความเร็วสูง + กัน 429)
 # ------------------------------------------
 with tab2:
     st.subheader("รวมรูปภาพเป็น PDF / Word")
@@ -395,12 +434,18 @@ with tab2:
                 type="password",
             )
         model_name = st.selectbox("เลือกโมเดล OCR", ["typhoon-ocr", "typhoon-ocr-v2"])
+        rpm_limit = st.slider(
+            "โควตาความเร็วสูงสุด (หน้าต่อนาที / RPM)",
+            min_value=5,
+            max_value=60,
+            value=18,
+            help="บัญชี Free API ของ Typhoon จำกัดที่ 20 ครั้ง/นาที (ตั้งไว้ 18 เพื่อป้องกัน Error 429 และระบบจะลองใหม่ให้อัตโนมัติหากติดลิมิต)",
+        )
         max_workers = st.slider(
-            "จำนวนหน้าที่ประมวลผลพร้อมกัน (ยิ่งสูงยิ่งเร็ว)",
+            "จำนวนหน้าที่ส่งพร้อมกัน",
             min_value=1,
             max_value=5,
-            value=4,
-            help="ส่งอ่านหลายหน้าพร้อมกัน (แนะนำ 3-4 เพื่อความเร็วสูงสุดโดยไม่ติด Rate Limit)",
+            value=3,
         )
         fast_resize = st.checkbox(
             "⚡ บีบอัดขนาดภาพอัตโนมัติก่อนส่งอ่าน (ช่วยให้มือถืออัปโหลดเร็วขึ้น 5 เท่า)",
@@ -462,6 +507,7 @@ with tab2:
                 status_text.text("⏳ กำลังเตรียมไฟล์รูปภาพ...")
                 raw_images_list = []
                 ocr_tasks = []
+                limiter = RateLimiter(max_per_minute=rpm_limit)
 
                 for idx, img_file in enumerate(sorted_images):
                     img_file.seek(0)
@@ -482,15 +528,16 @@ with tab2:
                                 processed_bytes,
                                 active_api_key.strip(),
                                 model_name,
+                                limiter,
                             )
                         )
 
-                # 2. รัน Typhoon OCR แบบขนาน (Parallel) หลายหน้าพร้อมกัน
+                # 2. รัน Typhoon OCR แบบขนานพร้อมตัวคุมจังหวะ Rate Limiter และ Auto-Retry
                 ocr_results = [""] * total_imgs
                 if enable_ocr and ocr_tasks:
                     completed_count = 0
                     status_text.text(
-                        f"⚡ กำลังอ่านข้อความพร้อมกัน {min(max_workers, total_imgs)} หน้า (0/{total_imgs})..."
+                        f"⚡ กำลังอ่านข้อความ (0/{total_imgs} หน้า) — ระบบคุมความเร็วอัตโนมัติป้องกัน Error 429..."
                     )
                     with ThreadPoolExecutor(max_workers=max_workers) as executor:
                         futures = [
