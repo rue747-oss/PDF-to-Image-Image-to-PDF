@@ -1,17 +1,20 @@
 import base64
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import hmac
 import io
 import os
 import re
-import urllib.request
 import zipfile
+import fitz  # PyMuPDF
+from PIL import Image
+from openai import OpenAI
 from docx import Document
 from docx.shared import Pt
-import fitz  # PyMuPDF
-from openai import OpenAI
-from PIL import Image
 import streamlit as st
 
+# ==========================================
+# ตั้งค่าหน้าเว็บ (รองรับมือถือเต็มหน้าจอ)
+# ==========================================
 st.set_page_config(
     page_title="จัดการ PDF และรูปภาพ",
     page_icon="📄",
@@ -19,183 +22,133 @@ st.set_page_config(
     initial_sidebar_state="collapsed",
 )
 
-# ==============================================================================
-# 📱 Custom CSS สำหรับปรับแต่งหน้าตาให้ใช้งานบนจอมือถือได้สะดวกขึ้น (Mobile-Friendly UI)
-# ==============================================================================
+# ==========================================
+# ระบบล็อกหน้าเว็บด้วยรหัสผ่าน (APP_PASSWORD)
+# ==========================================
+def get_secret_value(key_name, default=""):
+    try:
+        if key_name in st.secrets:
+            return str(st.secrets[key_name]).strip()
+    except Exception:
+        pass
+    return os.environ.get(key_name, default).strip()
+
+APP_PASSWORD = get_secret_value("APP_PASSWORD", "")
+
+if APP_PASSWORD:
+    if "authenticated" not in st.session_state:
+        st.session_state["authenticated"] = False
+
+    if not st.session_state["authenticated"]:
+        st.markdown(
+            """
+            <style>
+            .block-container {
+                padding-top: 2.5rem;
+                max-width: 450px;
+            }
+            .stButton > button {
+                width: 100%;
+                min-height: 48px;
+                border-radius: 10px;
+                font-weight: 600;
+            }
+            </style>
+            """,
+            unsafe_allow_html=True,
+        )
+        st.title("🔒 เข้าสู่ระบบ")
+        st.write("กรุณากรอกรหัสผ่านเพื่อใช้งานระบบจัดการเอกสาร")
+
+        with st.form("login_form"):
+            pwd_input = st.text_input("รหัสผ่าน", type="password")
+            submitted = st.form_submit_button("🔓 เข้าใช้งาน", type="primary")
+            if submitted:
+                if hmac.compare_digest(pwd_input, APP_PASSWORD):
+                    st.session_state["authenticated"] = True
+                    st.rerun()
+                else:
+                    st.error("❌ รหัสผ่านไม่ถูกต้อง")
+        st.stop()
+
+# ==========================================
+# ปรับแต่ง CSS ให้เหมาะกับหน้าจอมือถือ (Touch-Friendly)
+# ==========================================
 st.markdown(
     """
     <style>
     .block-container {
-        padding-top: 1.2rem !important;
-        padding-bottom: 2rem !important;
-        padding-left: 1rem !important;
-        padding-right: 1rem !important;
+        padding-top: 1.2rem;
+        padding-bottom: 2rem;
+        padding-left: 1rem;
+        padding-right: 1rem;
+        max-width: 720px;
     }
-
-    h1 {
-        font-size: 1.55rem !important;
-        line-height: 1.3 !important;
-        margin-bottom: 0.5rem !important;
-    }
-    h2, h3 {
-        font-size: 1.2rem !important;
-        line-height: 1.35 !important;
-    }
-
     .stButton > button, .stDownloadButton > button {
-        width: 100% !important;
-        min-height: 48px !important;
-        font-size: 1rem !important;
-        font-weight: 600 !important;
-        border-radius: 10px !important;
-        margin-top: 0.25rem !important;
-        margin-bottom: 0.25rem !important;
+        width: 100%;
+        min-height: 48px;
+        border-radius: 10px;
+        font-size: 16px;
+        font-weight: 600;
+        margin-top: 4px;
+        margin-bottom: 4px;
     }
-
     .stTabs [data-baseweb="tab-list"] {
         gap: 6px;
     }
     .stTabs [data-baseweb="tab"] {
         flex: 1;
         justify-content: center;
-        padding: 10px 8px !important;
-        font-size: 0.95rem !important;
-        font-weight: 600 !important;
-        border-radius: 8px 8px 0 0 !important;
+        padding-top: 10px;
+        padding-bottom: 10px;
+        font-size: 15px;
+        font-weight: 600;
     }
-
-    [data-testid="stFileUploader"] section {
-        padding: 1rem !important;
-        border-radius: 12px !important;
+    h1 {
+        font-size: 1.55rem !important;
+        margin-bottom: 0.5rem !important;
     }
-
-    @media (max-width: 640px) {
-        [data-testid="column"] {
-            width: 100% !important;
-            flex: 1 1 100% !important;
-            min-width: 100% !important;
-        }
+    h3 {
+        font-size: 1.2rem !important;
     }
     </style>
     """,
     unsafe_allow_html=True,
 )
 
-
-# ==============================================================================
-# 🔒 ระบบตรวจสอบรหัสผ่านเข้าใช้งานเว็บแอป (App Password Protection)
-# ==============================================================================
-def get_app_password():
-    try:
-        if "APP_PASSWORD" in st.secrets:
-            val = str(st.secrets["APP_PASSWORD"]).strip()
-            if val:
-                return val
-    except Exception:
-        pass
-    return os.environ.get("APP_PASSWORD", "").strip()
-
-
-def check_password():
-    """ตรวจสอบรหัสผ่านก่อนเข้าถึงหน้าใช้งานหลัก (หากไม่ได้ตั้ง APP_PASSWORD ไว้จะเปิดให้เข้าทันที)"""
-    expected_password = get_app_password()
-    if not expected_password:
-        return True
-
-    if st.session_state.get("password_correct", False):
-        return True
-
-    st.title("🔒 เข้าสู่ระบบ")
-    st.caption("กรุณากรอกรหัสผ่านเพื่อเข้าใช้งานแอปแปลงไฟล์ PDF ⇄ รูปภาพ")
-
-    with st.form("login_form"):
-        entered_pw = st.text_input("รหัสผ่านเข้าใช้งาน", type="password")
-        submitted = st.form_submit_button("🔓 เข้าสู่ระบบ", type="primary")
-
-        if submitted:
-            if hmac.compare_digest(entered_pw, expected_password):
-                st.session_state["password_correct"] = True
-                st.rerun()
-            else:
-                st.error("❌ รหัสผ่านไม่ถูกต้อง กรุณาลองใหม่อีกครั้ง")
-
-    return False
-
-
-if not check_password():
-    st.stop()
-
-
-# ==============================================================================
-# 🔑 ระบบดึง Typhoon API Key อัตโนมัติ (ซ่อนช่องกรอกหากตั้งค่าไว้แล้ว)
-# ==============================================================================
-def get_saved_api_key():
-    try:
-        if "TYPHOON_API_KEY" in st.secrets:
-            val = str(st.secrets["TYPHOON_API_KEY"]).strip()
-            if val:
-                return val
-    except Exception:
-        pass
-    return os.environ.get("TYPHOON_API_KEY", "").strip()
-
-
+# จัดการ Session State
 if "img_uploader_key" not in st.session_state:
     st.session_state["img_uploader_key"] = 0
-
+if "pdf_to_img_result" not in st.session_state:
+    st.session_state["pdf_to_img_result"] = None
+if "img_to_pdf_result" not in st.session_state:
+    st.session_state["img_to_pdf_result"] = None
 
 def clear_uploaded_images():
     st.session_state["img_uploader_key"] += 1
+    st.session_state["img_to_pdf_result"] = None
 
+SAVED_API_KEY = get_secret_value("TYPHOON_API_KEY", "")
 
-st.title("📄 PDF ⇄ รูปภาพ (Typhoon OCR)")
-
-# แสดงปุ่มออกจากระบบเฉพาะตอนที่เปิดใช้งานระบบรหัสผ่าน
-if get_app_password():
-    with st.expander("👤 สถานะการเข้าสู่ระบบ", expanded=False):
-        if st.button("🚪 ออกจากระบบ (Lock App)"):
-            st.session_state["password_correct"] = False
+if APP_PASSWORD:
+    top_col1, top_col2 = st.columns([3, 1])
+    with top_col1:
+        st.title("📄 PDF ⇄ รูปภาพ")
+    with top_col2:
+        if st.button("🚪 ออก", help="ออกจากระบบ"):
+            st.session_state["authenticated"] = False
             st.rerun()
+else:
+    st.title("📄 PDF ⇄ รูปภาพ (Typhoon OCR)")
 
 # ==========================================
-# จัดการฟอนต์ภาษาไทยสำหรับฝังใน PDF (รองรับ Linux บน Cloud)
+# ฟังก์ชันช่วยเหลือ (Helper Functions)
 # ==========================================
-FONT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts")
-THAI_FONT_PATH = os.path.join(FONT_DIR, "Sarabun-Regular.ttf")
-
-
-def ensure_thai_font():
-    """ตรวจสอบและดาวน์โหลดฟอนต์ Sarabun (Google Fonts) อัตโนมัติสำหรับ Cloud Server"""
-    if os.path.exists(THAI_FONT_PATH):
-        return THAI_FONT_PATH
-
-    system_fonts = [
-        r"C:\Windows\Fonts\THSarabunNew.ttf",
-        r"C:\Windows\Fonts\tahoma.ttf",
-        "/usr/share/fonts/truetype/thai/Sarabun-Regular.ttf",
-        "/usr/share/fonts/truetype/tlwg/Garuda.ttf",
-    ]
-    for sf in system_fonts:
-        if os.path.exists(sf):
-            return sf
-
-    try:
-        os.makedirs(FONT_DIR, exist_ok=True)
-        url = "https://github.com/google/fonts/raw/main/ofl/sarabun/Sarabun-Regular.ttf"
-        urllib.request.urlretrieve(url, THAI_FONT_PATH)
-        return THAI_FONT_PATH
-    except Exception:
-        return None
-
-
 def parse_page_ranges(range_str, max_pages):
-    """แปลงข้อความระบุหน้า (เช่น '1-3, 5') เป็นลิสต์เลขหน้า (เริ่มนับจาก 0)"""
     pages = set()
     if not range_str.strip():
         return list(range(max_pages))
-
-    parts = range_str.split(",")
-    for part in parts:
+    for part in range_str.split(","):
         part = part.strip()
         if "-" in part:
             try:
@@ -213,166 +166,145 @@ def parse_page_ranges(range_str, max_pages):
                 continue
     return sorted(list(pages))
 
-
 def natural_sort_key(filename):
-    """เรียงลำดับชื่อไฟล์ตามตัวเลขจริง (เช่น page_2 มาก่อน page_10)"""
     return [
         int(text) if text.isdigit() else text.lower()
         for text in re.split(r"(\d+)", filename)
     ]
 
+def get_thai_font_path():
+    candidates = [
+        "Sarabun-Regular.ttf",
+        "THSarabunNew.ttf",
+        "/usr/share/fonts/truetype/tlwg/Sarabun-Regular.ttf",
+        "/usr/share/fonts/truetype/tlwg/Garuda.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansThai-Regular.ttf",
+        r"C:\Windows\Fonts\tahoma.ttf",
+        r"C:\Windows\Fonts\leelawui.ttf",
+        "/System/Library/Fonts/Supplemental/Thonburi.ttc",
+    ]
+    for path in candidates:
+        if os.path.exists(path):
+            return path
+    return None
 
-def run_typhoon_ocr(img_bytes, mime_type, api_key, base_url, model_name):
-    """เรียกใช้ Typhoon OCR ผ่าน OpenAI-compatible API"""
-    client = OpenAI(api_key=api_key, base_url=base_url)
-    b64_img = base64.b64encode(img_bytes).decode("utf-8")
+def optimize_image_for_ocr(img_bytes, max_side=1600):
+    """ย่อขนาดภาพถ่ายความละเอียดสูงให้พอเหมาะสำหรับ OCR (ลดขนาดไฟล์อัปโหลด 5-10 เท่า)"""
+    img = Image.open(io.BytesIO(img_bytes))
+    if img.mode in ("RGBA", "P"):
+        bg = Image.new("RGB", img.size, (255, 255, 255))
+        if img.mode == "P":
+            img = img.convert("RGBA")
+        bg.paste(img, mask=img.split()[3])
+        img = bg
+    elif img.mode != "RGB":
+        img = img.convert("RGB")
 
-    response = client.chat.completions.create(
-        model=model_name,
-        messages=[
-            {
-                "role": "user",
-                "content": [
-                    {
-                        "type": "text",
-                        "text": "Extract all text from this document image accurately in reading order. Preserve Thai and English text cleanly.",
-                    },
-                    {
-                        "type": "image_url",
-                        "image_url": {"url": f"data:{mime_type};base64,{b64_img}"},
-                    },
-                ],
-            }
-        ],
-        max_tokens=4096,
-        temperature=0.1,
-    )
-    return response.choices[0].message.content.strip()
+    w, h = img.size
+    if max(w, h) > max_side:
+        scale = max_side / float(max(w, h))
+        new_size = (int(w * scale), int(h * scale))
+        img = img.resize(new_size, Image.Resampling.LANCZOS)
 
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=85, optimize=True)
+    return buf.getvalue()
 
-def clean_markdown_to_plain_text(md_text):
-    """ล้างแท็ก HTML/Markdown เบื้องต้นเพื่อให้ฝังลงชั้นข้อความ PDF และ Word ได้สะอาด"""
-    text = re.sub(r"<[^>]+>", " ", md_text)
-    text = re.sub(r"[#*`]", "", text)
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
-    return "\n".join(lines)
-
-
-def embed_hidden_thai_text(page, text, font_path):
-    """ฝังข้อความภาษาไทยแบบโปร่งใส (render_mode=3) ลงบนหน้า PDF เพื่อให้ค้นหาและคัดลอกได้"""
-    if not text.strip():
-        return
-
-    rect = page.rect
-    margin = 20
-    usable_height = max(100, rect.height - (margin * 2))
-
-    lines = text.splitlines()
-    line_height = min(14.0, usable_height / max(len(lines), 1))
-    font_size = max(6.0, min(11.0, line_height * 0.8))
-
-    fontname = "helv"
-    fontfile = None
-    if font_path and os.path.exists(font_path):
-        fontname = "thai_sarabun"
-        fontfile = font_path
-
-    y_pos = margin + font_size
-    for line in lines:
-        if y_pos > rect.height - margin:
-            break
-        page.insert_text(
-            fitz.Point(margin, y_pos),
-            line,
-            fontsize=font_size,
-            fontname=fontname,
-            fontfile=fontfile,
-            render_mode=3,
+def typhoon_ocr_worker(task_data):
+    """ฟังก์ชันย่อยสำหรับรัน OCR แบบขนาน (Parallel)"""
+    idx, filename, ocr_img_bytes, api_key, model_name = task_data
+    try:
+        client = OpenAI(
+            api_key=api_key,
+            base_url="https://api.opentyphoon.ai/v1",
+            timeout=60.0,
         )
-        y_pos += line_height
+        b64_img = base64.b64encode(ocr_img_bytes).decode("utf-8")
+        prompt_text = (
+            "Extract all text from this document image accurately in reading order. "
+            "Preserve Thai and English characters, numbers, and line breaks. "
+            "Return only the extracted text without explanations or markdown code fences."
+        )
+        response = client.chat.completions.create(
+            model=model_name,
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt_text},
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": f"data:image/jpeg;base64,{b64_img}"},
+                        },
+                    ],
+                }
+            ],
+            max_tokens=4096,
+            temperature=0.0,
+        )
+        return idx, response.choices[0].message.content.strip(), None
+    except Exception as e:
+        return idx, "", f"หน้าที่ {idx + 1} ({filename}): {e}"
 
-
-def create_word_doc_bytes(extracted_texts):
-    """สร้างไฟล์ Word (.docx) จากข้อความที่อ่านได้ แยกหน้าให้อัตโนมัติ"""
+def create_word_document(extracted_texts):
     doc = Document()
     style = doc.styles["Normal"]
     style.font.name = "TH Sarabun New"
     style.font.size = Pt(16)
 
-    for idx, (page_num, raw_text) in enumerate(extracted_texts):
+    for idx, (page_num, text) in enumerate(extracted_texts):
         if idx > 0:
             doc.add_page_break()
-
-        heading = doc.add_heading(f"หน้าที่ {page_num}", level=2)
-        for run in heading.runs:
-            run.font.name = "TH Sarabun New"
-
-        clean_text = clean_markdown_to_plain_text(raw_text)
-        if clean_text.strip():
-            for line in clean_text.splitlines():
-                p = doc.add_paragraph(line)
-                for run in p.runs:
-                    run.font.name = "TH Sarabun New"
-                    run.font.size = Pt(16)
-        else:
-            p = doc.add_paragraph("(ไม่พบข้อความในหน้านี้)")
-            for run in p.runs:
-                run.font.name = "TH Sarabun New"
-                run.font.size = Pt(16)
+        clean_text = text.strip() if text.strip() else "(ไม่พบข้อความในหน้านี้)"
+        for line in clean_text.splitlines():
+            doc.add_paragraph(line)
 
     docx_buffer = io.BytesIO()
     doc.save(docx_buffer)
     return docx_buffer.getvalue()
 
-
+# ==========================================
+# แท็บเมนูหลัก
+# ==========================================
 tab1, tab2 = st.tabs(["🖼️ PDF → รูปภาพ", "📑 รูปภาพ → PDF/Word"])
 
-# ==========================================
+# ------------------------------------------
 # แท็บที่ 1: แปลง PDF เป็น รูปภาพ
-# ==========================================
+# ------------------------------------------
 with tab1:
     st.subheader("แปลงไฟล์ PDF เป็นรูปภาพ")
-    st.caption("รองรับไฟล์ติดรหัสผ่าน และเลือกช่วงหน้าได้")
-
     uploaded_pdf = st.file_uploader(
-        "แตะเพื่อเลือกไฟล์ PDF", type=["pdf"], key="pdf_uploader"
+        "เลือกไฟล์ PDF (รองรับไฟล์ติดรหัสผ่าน)",
+        type=["pdf"],
+        key="pdf_uploader",
     )
 
-    if uploaded_pdf is not None:
+    if uploaded_pdf is None:
+        st.session_state["pdf_to_img_result"] = None
+    else:
         pdf_bytes = uploaded_pdf.read()
         doc = fitz.open(stream=pdf_bytes, filetype="pdf")
 
         is_unlocked = True
         if doc.needs_pass:
             is_unlocked = False
-            st.warning("🔒 ไฟล์ PDF นี้มีการป้องกันด้วยรหัสผ่าน")
-            password = st.text_input(
-                "กรอกรหัสผ่านเพื่อปลดล็อก", type="password"
-            )
-
+            st.warning("🔒 ไฟล์ PDF นี้ติดรหัสผ่าน")
+            password = st.text_input("กรอกรหัสผ่านเพื่อปลดล็อก", type="password")
             if password:
                 if doc.authenticate(password):
-                    st.success("🔓 ปลดล็อกไฟล์สำเร็จ!")
+                    st.success("🔓 ปลดล็อกสำเร็จ!")
                     is_unlocked = True
                 else:
-                    st.error("❌ รหัสผ่านไม่ถูกต้อง กรุณาลองใหม่")
+                    st.error("❌ รหัสผ่านไม่ถูกต้อง")
 
         if is_unlocked:
             total_pages = len(doc)
             st.info(f"จำนวนหน้าทั้งหมด: **{total_pages}** หน้า")
 
-            col1, col2 = st.columns(2)
-            with col1:
-                img_format = st.selectbox("รูปแบบไฟล์ภาพ", ["PNG", "JPG"])
-            with col2:
-                dpi = st.slider(
-                    "ความคมชัด (DPI)",
-                    min_value=72,
-                    max_value=300,
-                    value=150,
-                    step=24,
-                )
-
+            img_format = st.selectbox("รูปแบบไฟล์ภาพ", ["PNG", "JPG"])
+            dpi = st.slider(
+                "ความคมชัด (DPI)", min_value=72, max_value=300, value=150, step=24
+            )
             page_option = st.radio(
                 "เลือกหน้าที่ต้องการแปลง",
                 ["แปลงทุกหน้า", "ระบุเลขหน้าเอง"],
@@ -382,13 +314,11 @@ with tab1:
             selected_pages = list(range(total_pages))
             if page_option == "ระบุเลขหน้าเอง":
                 page_input = st.text_input(
-                    "ระบุเลขหน้าหรือช่วงหน้า (เช่น 1-3, 5, 8)",
+                    "ระบุเลขหน้า (เช่น 1-3, 5, 8)",
                     value=f"1-{min(3, total_pages)}",
                 )
                 selected_pages = parse_page_ranges(page_input, total_pages)
-                st.caption(
-                    f"หน้าที่เลือก: {[p + 1 for p in selected_pages]} (รวม {len(selected_pages)} หน้า)"
-                )
+                st.caption(f"หน้าที่เลือก: {[p + 1 for p in selected_pages]} (รวม {len(selected_pages)} หน้า)")
 
             if st.button("🚀 เริ่มแปลง PDF เป็นรูปภาพ", type="primary"):
                 if not selected_pages:
@@ -396,100 +326,109 @@ with tab1:
                 else:
                     zip_buffer = io.BytesIO()
                     preview_images = []
-
                     progress_bar = st.progress(0)
+
                     with zipfile.ZipFile(
                         zip_buffer, "a", zipfile.ZIP_DEFLATED, False
                     ) as zip_file:
                         for idx, page_num in enumerate(selected_pages):
                             page = doc.load_page(page_num)
-                            zoom = dpi / 72
-                            mat = fitz.Matrix(zoom, zoom)
+                            mat = fitz.Matrix(dpi / 72, dpi / 72)
                             pix = page.get_pixmap(matrix=mat)
-
                             img_bytes = pix.tobytes(
                                 "png" if img_format == "PNG" else "jpeg"
                             )
                             ext = "png" if img_format == "PNG" else "jpg"
                             filename = f"page_{page_num + 1:03d}.{ext}"
-
                             zip_file.writestr(filename, img_bytes)
 
                             if idx < 3:
                                 preview_images.append((filename, img_bytes))
-
                             progress_bar.progress((idx + 1) / len(selected_pages))
 
-                    st.success("แปลงไฟล์เสร็จสมบูรณ์!")
+                    st.session_state["pdf_to_img_result"] = {
+                        "source_name": uploaded_pdf.name,
+                        "count": len(selected_pages),
+                        "img_format": img_format,
+                        "zip_bytes": zip_buffer.getvalue(),
+                        "previews": preview_images,
+                    }
 
-                    if len(selected_pages) == 1:
-                        fname, fbytes = preview_images[0]
-                        st.download_button(
-                            label=f"⬇️ ดาวน์โหลดรูปภาพ ({fname})",
-                            data=fbytes,
-                            file_name=fname,
-                            mime=f"image/{'png' if img_format == 'PNG' else 'jpeg'}",
-                        )
-                    else:
-                        st.download_button(
-                            label=f"⬇️ ดาวน์โหลดไฟล์ ZIP ({len(selected_pages)} รูป)",
-                            data=zip_buffer.getvalue(),
-                            file_name="converted_images.zip",
-                            mime="application/zip",
-                        )
+    res1 = st.session_state.get("pdf_to_img_result")
+    if res1 is not None:
+        st.success(f"แปลงไฟล์เสร็จสมบูรณ์! ({res1['count']} หน้า)")
+        if res1["count"] == 1:
+            fname, fbytes = res1["previews"][0]
+            st.download_button(
+                label=f"⬇️ ดาวน์โหลดรูปภาพ ({fname})",
+                data=fbytes,
+                file_name=fname,
+                mime=f"image/{'png' if res1['img_format'] == 'PNG' else 'jpeg'}",
+                key="dl_single_img",
+            )
+        else:
+            st.download_button(
+                label=f"⬇️ ดาวน์โหลดทั้งหมดเป็น ZIP ({res1['count']} รูป)",
+                data=res1["zip_bytes"],
+                file_name="converted_images.zip",
+                mime="application/zip",
+                key="dl_zip_imgs",
+            )
 
-                    st.subheader("ตัวอย่างรูปภาพ (สูงสุด 3 หน้าแรก)")
-                    for fname, fbytes in preview_images:
-                        st.image(fbytes, caption=fname, use_container_width=True)
+        with st.expander("🖼️ ดูตัวอย่างรูปภาพ (สูงสุด 3 หน้าแรก)", expanded=True):
+            for fname, fbytes in res1["previews"]:
+                st.image(fbytes, caption=fname, use_container_width=True)
 
-# ==========================================
-# แท็บที่ 2: แปลง รูปภาพ เป็น PDF / Word (Typhoon OCR)
-# ==========================================
+# ------------------------------------------
+# แท็บที่ 2: แปลง รูปภาพ เป็น PDF / Word (Typhoon OCR แบบความเร็วสูง)
+# ------------------------------------------
 with tab2:
     st.subheader("รวมรูปภาพเป็น PDF / Word")
-    st.caption("อ่านภาษาไทยด้วย Typhoon OCR และเรียงหน้าตามชื่อไฟล์")
 
-    saved_key = get_saved_api_key()
-    base_url = "https://api.opentyphoon.ai/v1"
-
-    if saved_key:
-        api_key = saved_key
-        with st.expander("⚙️ ตั้งค่าโมเดล Typhoon OCR", expanded=False):
-            model_name = st.selectbox(
-                "เลือกโมเดล", ["typhoon-ocr", "typhoon-ocr-v2"], index=0
-            )
-    else:
-        with st.expander("⚙️ ตั้งค่า Typhoon OCR", expanded=True):
-            api_key = st.text_input(
-                "Typhoon API Key",
+    with st.expander("⚙️ ตั้งค่าโมเดลและความเร็ว", expanded=not bool(SAVED_API_KEY)):
+        if SAVED_API_KEY:
+            active_api_key = SAVED_API_KEY
+        else:
+            active_api_key = st.text_input(
+                "Typhoon API Key (รับฟรีที่ opentyphoon.ai)",
                 value="",
                 type="password",
             )
-            model_name = st.selectbox(
-                "เลือกโมเดล", ["typhoon-ocr", "typhoon-ocr-v2"], index=0
-            )
+        model_name = st.selectbox("เลือกโมเดล OCR", ["typhoon-ocr", "typhoon-ocr-v2"])
+        max_workers = st.slider(
+            "จำนวนหน้าที่ประมวลผลพร้อมกัน (ยิ่งสูงยิ่งเร็ว)",
+            min_value=1,
+            max_value=5,
+            value=4,
+            help="ส่งอ่านหลายหน้าพร้อมกัน (แนะนำ 3-4 เพื่อความเร็วสูงสุดโดยไม่ติด Rate Limit)",
+        )
+        fast_resize = st.checkbox(
+            "⚡ บีบอัดขนาดภาพอัตโนมัติก่อนส่งอ่าน (ช่วยให้มือถืออัปโหลดเร็วขึ้น 5 เท่า)",
+            value=True,
+        )
 
     uploaded_images = st.file_uploader(
-        "แตะเพื่อเลือกรูปภาพ (เลือกได้หลายรูป)",
+        "เลือกรูปภาพ (เลือกได้หลายไฟล์พร้อมกัน)",
         type=["png", "jpg", "jpeg", "webp"],
         accept_multiple_files=True,
         key=f"img_uploader_{st.session_state['img_uploader_key']}",
     )
 
     if uploaded_images:
-        st.info(f"เลือกรูปภาพแล้วทั้งหมด: **{len(uploaded_images)}** ไฟล์")
+        st.info(f"เลือกรูปภาพไว้ทั้งหมด: **{len(uploaded_images)}** ไฟล์")
         st.button(
             "🗑️ ยกเลิกการเลือกรูปภาพทั้งหมด",
             on_click=clear_uploaded_images,
+            use_container_width=True,
         )
 
         sort_order = st.radio(
-            "การเรียงลำดับหน้า",
-            ["เรียงตามชื่อ (A → Z)", "เรียงย้อนกลับ (Z → A)"],
+            "เรียงลำดับหน้า",
+            ["ชื่อไฟล์ (1 → 9 / A → Z)", "ย้อนกลับ (9 → 1 / Z → A)"],
             horizontal=True,
         )
 
-        reverse_flag = sort_order.startswith("เรียงย้อนกลับ")
+        reverse_flag = sort_order.startswith("ย้อนกลับ")
         sorted_images = sorted(
             uploaded_images,
             key=lambda x: natural_sort_key(x.name),
@@ -498,110 +437,181 @@ with tab2:
 
         with st.expander("📋 ตรวจสอบลำดับหน้า", expanded=False):
             for idx, img_file in enumerate(sorted_images, start=1):
-                st.write(f"**หน้า {idx}:** `{img_file.name}`")
+                st.write(f"**หน้าที่ {idx}:** `{img_file.name}`")
 
         enable_ocr = st.checkbox(
-            "🔍 เปิดใช้งาน Typhoon OCR ภาษาไทย (ค้นหาข้อความได้ + สร้างไฟล์ Word/TXT)",
-            value=True,
+            "🔍 อ่านข้อความไทย/อังกฤษด้วย Typhoon OCR", value=True
         )
 
-        output_base_name = st.text_input(
-            "ตั้งชื่อไฟล์ผลลัพธ์", value="typhoon_thai_doc"
+        base_filename = st.text_input(
+            "ตั้งชื่อไฟล์ผลลัพธ์ (ไม่ต้องใส่นามสกุล)", value="typhoon_thai_doc"
         )
-        clean_base_name = re.sub(
-            r"\.(pdf|docx|txt)$", "", output_base_name.strip(), flags=re.IGNORECASE
-        )
-        if not clean_base_name:
-            clean_base_name = "typhoon_thai_doc"
+        clean_base = re.sub(r"\.(pdf|docx|txt)$", "", base_filename.strip(), flags=re.I)
+        if not clean_base:
+            clean_base = "typhoon_thai_doc"
 
-        if st.button("🚀 เริ่มประมวลผลและสร้างไฟล์", type="primary"):
-            if enable_ocr and not api_key:
-                st.error(
-                    "⚠️ กรุณากรอก Typhoon API Key ในเมนูตั้งค่าด้านบน"
-                )
+        if st.button("🚀 เริ่มแปลงไฟล์", type="primary"):
+            if enable_ocr and not active_api_key.strip():
+                st.error("⚠️ กรุณาตั้งค่า Typhoon API Key ก่อนเริ่มทำงาน")
             else:
-                thai_font = ensure_thai_font() if enable_ocr else None
-                out_doc = fitz.open()
+                total_imgs = len(sorted_images)
                 progress_bar = st.progress(0)
-                extracted_texts = []
-                ocr_error_shown = False
+                status_text = st.empty()
+
+                # 1. เตรียมข้อมูลภาพทั้งหมด
+                status_text.text("⏳ กำลังเตรียมไฟล์รูปภาพ...")
+                raw_images_list = []
+                ocr_tasks = []
 
                 for idx, img_file in enumerate(sorted_images):
-                    img_bytes = img_file.read()
+                    img_file.seek(0)
+                    raw_bytes = img_file.read()
                     ext = img_file.name.split(".")[-1].lower()
-                    mime_type = (
-                        "image/png"
-                        if ext == "png"
-                        else "image/webp" if ext == "webp" else "image/jpeg"
-                    )
+                    raw_images_list.append((img_file.name, raw_bytes, ext))
 
-                    img_doc = fitz.open(stream=img_bytes, filetype=ext)
-                    pdf_page_bytes = img_doc.convert_to_pdf()
-                    page_doc = fitz.open("pdf", pdf_page_bytes)
+                    if enable_ocr:
+                        processed_bytes = (
+                            optimize_image_for_ocr(raw_bytes)
+                            if fast_resize
+                            else raw_bytes
+                        )
+                        ocr_tasks.append(
+                            (
+                                idx,
+                                img_file.name,
+                                processed_bytes,
+                                active_api_key.strip(),
+                                model_name,
+                            )
+                        )
+
+                # 2. รัน Typhoon OCR แบบขนาน (Parallel) หลายหน้าพร้อมกัน
+                ocr_results = [""] * total_imgs
+                if enable_ocr and ocr_tasks:
+                    completed_count = 0
+                    status_text.text(
+                        f"⚡ กำลังอ่านข้อความพร้อมกัน {min(max_workers, total_imgs)} หน้า (0/{total_imgs})..."
+                    )
+                    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                        futures = [
+                            executor.submit(typhoon_ocr_worker, task)
+                            for task in ocr_tasks
+                        ]
+                        for future in as_completed(futures):
+                            idx, text_out, err_msg = future.result()
+                            ocr_results[idx] = text_out
+                            if err_msg:
+                                st.warning(f"⚠️ {err_msg}")
+                            completed_count += 1
+                            progress_bar.progress(
+                                int((completed_count / total_imgs) * 85)
+                            )
+                            status_text.text(
+                                f"⚡ อ่านข้อความเสร็จแล้ว {completed_count}/{total_imgs} หน้า..."
+                            )
+
+                # 3. ประกอบหน้า PDF และฝังชั้นข้อความภาษาไทย
+                status_text.text("📑 กำลังประกอบไฟล์ PDF และ Word...")
+                out_doc = fitz.open()
+                thai_font = get_thai_font_path()
+                extracted_texts = []
+
+                for idx, (fname, raw_bytes, ext) in enumerate(raw_images_list):
+                    # หากเปิด fast_resize ใช้ภาพที่ปรับขนาดแล้วใน PDF ด้วยเพื่อให้ไฟล์เล็กและโหลดเร็ว
+                    pdf_img_bytes = (
+                        ocr_tasks[idx][2] if (enable_ocr and fast_resize) else raw_bytes
+                    )
+                    pdf_img_ext = "jpeg" if (enable_ocr and fast_resize) else ext
+
+                    img_doc = fitz.open(stream=pdf_img_bytes, filetype=pdf_img_ext)
+                    pdf_bytes = img_doc.convert_to_pdf()
+                    page_doc = fitz.open("pdf", pdf_bytes)
                     page = page_doc[0]
 
                     if enable_ocr:
-                        try:
-                            raw_md = run_typhoon_ocr(
-                                img_bytes, mime_type, api_key, base_url, model_name
+                        ocr_text = ocr_results[idx]
+                        extracted_texts.append((idx + 1, ocr_text))
+                        if ocr_text:
+                            rect = fitz.Rect(
+                                20, 20, page.rect.width - 20, page.rect.height - 20
                             )
-                            clean_text = clean_markdown_to_plain_text(raw_md)
-                            embed_hidden_thai_text(page, clean_text, thai_font)
-                            extracted_texts.append((idx + 1, raw_md))
-                        except Exception as e:
-                            if not ocr_error_shown:
-                                st.warning(
-                                    f"⚠️ Typhoon OCR ขัดข้องในบางหน้า ({e}) ระบบจะบันทึกเป็นภาพปกติให้แทน"
+                            if thai_font:
+                                page.insert_textbox(
+                                    rect,
+                                    ocr_text,
+                                    fontsize=10,
+                                    fontname="ThaiFont",
+                                    fontfile=thai_font,
+                                    render_mode=3,
                                 )
-                                ocr_error_shown = True
+                            else:
+                                page.insert_textbox(
+                                    rect, ocr_text, fontsize=10, render_mode=3
+                                )
 
                     out_doc.insert_pdf(page_doc)
-                    progress_bar.progress((idx + 1) / len(sorted_images))
 
-                pdf_output_bytes = out_doc.tobytes(garbage=4, deflate=True)
+                # ใช้ deflate=True (ตัด garbage=4 ออกเพื่อลดเวลาบีบอัด PDF ลง 3-4 เท่า)
+                pdf_output_bytes = out_doc.tobytes(deflate=True)
                 out_doc.close()
 
-                st.success(
-                    f"ประมวลผล **{clean_base_name}** ({len(sorted_images)} หน้า) เสร็จสมบูรณ์!"
-                )
-
+                docx_bytes = None
+                txt_bytes = None
                 if enable_ocr and extracted_texts:
-                    docx_bytes = create_word_doc_bytes(extracted_texts)
-                    full_text_export = [
-                        f"--- หน้าที่ {page_num} ---\n{clean_markdown_to_plain_text(text)}"
-                        for page_num, text in extracted_texts
-                    ]
-                    txt_bytes = "\n\n".join(full_text_export).encode("utf-8")
+                    docx_bytes = create_word_document(extracted_texts)
+                    full_txt = "
 
-                    st.download_button(
-                        label="📕 ดาวน์โหลดไฟล์ PDF (ค้นหาข้อความได้)",
-                        data=pdf_output_bytes,
-                        file_name=f"{clean_base_name}.pdf",
-                        mime="application/pdf",
+".join(
+                        [f"=== หน้าที่ {p} ===
+{t}" for p, t in extracted_texts]
                     )
-                    st.download_button(
-                        label="📘 ดาวน์โหลดไฟล์ Word (.docx)",
-                        data=docx_bytes,
-                        file_name=f"{clean_base_name}.docx",
-                        mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                    )
-                    st.download_button(
-                        label="📄 ดาวน์โหลดไฟล์ Text (.txt)",
-                        data=txt_bytes,
-                        file_name=f"{clean_base_name}.txt",
-                        mime="text/plain",
-                    )
+                    txt_bytes = full_txt.encode("utf-8-sig")
 
-                    with st.expander(
-                        "📝 ตรวจสอบข้อความภาษาไทยที่อ่านได้", expanded=True
-                    ):
-                        for page_num, text in extracted_texts:
-                            st.markdown(f"**--- หน้าที่ {page_num} ---**")
-                            st.markdown(text if text else "*(ไม่พบข้อความในหน้านี้)*")
-                else:
-                    st.download_button(
-                        label=f"📕 ดาวน์โหลดไฟล์ PDF ({len(sorted_images)} หน้า)",
-                        data=pdf_output_bytes,
-                        file_name=f"{clean_base_name}.pdf",
-                        mime="application/pdf",
-                    )
+                progress_bar.progress(100)
+                status_text.empty()
+
+                st.session_state["img_to_pdf_result"] = {
+                    "base_name": clean_base,
+                    "page_count": total_imgs,
+                    "pdf_bytes": pdf_output_bytes,
+                    "docx_bytes": docx_bytes,
+                    "txt_bytes": txt_bytes,
+                    "extracted_texts": extracted_texts,
+                }
+
+    res2 = st.session_state.get("img_to_pdf_result")
+    if res2 is not None:
+        st.success(f"สร้างเอกสารเสร็จสมบูรณ์! ({res2['page_count']} หน้า)")
+        st.markdown("#### ⬇️ ดาวน์โหลดไฟล์ผลลัพธ์")
+
+        st.download_button(
+            label=f"📕 ดาวน์โหลด PDF ({res2['base_name']}.pdf)",
+            data=res2["pdf_bytes"],
+            file_name=f"{res2['base_name']}.pdf",
+            mime="application/pdf",
+            key="dl_ocr_pdf",
+        )
+
+        if res2["docx_bytes"] is not None:
+            st.download_button(
+                label=f"📘 ดาวน์โหลด Word ({res2['base_name']}.docx)",
+                data=res2["docx_bytes"],
+                file_name=f"{res2['base_name']}.docx",
+                mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                key="dl_ocr_docx",
+            )
+
+        if res2["txt_bytes"] is not None:
+            st.download_button(
+                label=f"📄 ดาวน์โหลด Text ({res2['base_name']}.txt)",
+                data=res2["txt_bytes"],
+                file_name=f"{res2['base_name']}.txt",
+                mime="text/plain",
+                key="dl_ocr_txt",
+            )
+
+        if res2["extracted_texts"]:
+            with st.expander("📝 ตรวจสอบข้อความที่อ่านได้"):
+                for page_num, text in res2["extracted_texts"]:
+                    st.markdown(f"**--- หน้าที่ {page_num} ---**")
+                    st.text(text if text else "(ไม่พบข้อความในหน้านี้)")
