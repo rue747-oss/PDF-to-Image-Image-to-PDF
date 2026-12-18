@@ -8,16 +8,13 @@ import re
 import threading
 import time
 import zipfile
-import fitz  # PyMuPDF
+import pymupdf as fitz
 from PIL import Image
 from openai import OpenAI
 from docx import Document
 from docx.shared import Pt
 import streamlit as st
 
-# ==========================================
-# ตั้งค่าหน้าเว็บ (รองรับมือถือและคอมพิวเตอร์เต็มหน้าจอ)
-# ==========================================
 st.set_page_config(
     page_title="จัดการ PDF และรูปภาพ",
     page_icon="📄",
@@ -25,9 +22,6 @@ st.set_page_config(
     initial_sidebar_state="collapsed",
 )
 
-# ==========================================
-# ระบบล็อกหน้าเว็บด้วยรหัสผ่าน (ทำงานเฉพาะเมื่อตั้งค่า APP_PASSWORD)
-# ==========================================
 def get_secret_value(key_name, default=""):
     try:
         if key_name in st.secrets:
@@ -74,9 +68,6 @@ if APP_PASSWORD:
                     st.error("❌ รหัสผ่านไม่ถูกต้อง")
         st.stop()
 
-# ==========================================
-# ปรับแต่ง CSS ให้เหมาะกับหน้าจอมือถือและคอมพิวเตอร์
-# ==========================================
 st.markdown(
     """
     <style>
@@ -119,7 +110,6 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-# จัดการ Session State
 if "img_uploader_key" not in st.session_state:
     st.session_state["img_uploader_key"] = 0
 if "pdf_to_img_result" not in st.session_state:
@@ -130,6 +120,21 @@ if "img_to_pdf_result" not in st.session_state:
 def clear_uploaded_images():
     st.session_state["img_uploader_key"] += 1
     st.session_state["img_to_pdf_result"] = None
+
+def sanitize_filename(name, default_name="document"):
+    cleaned = re.sub(r'[\\/*?:"<>|]', "_", name.strip())
+    return cleaned if cleaned else default_name
+
+def make_mobile_download_link(file_bytes, filename, mime_type, label):
+    b64 = base64.b64encode(file_bytes).decode("utf-8")
+    size_mb = len(file_bytes) / (1024 * 1024)
+    return (
+        f'<a href="data:{mime_type};base64,{b64}" download="{filename}" '
+        'style="display:block; width:100%; box-sizing:border-box; text-align:center; '
+        'padding:12px 16px; margin:6px 0; background-color:#f0f2f6; color:#1f2937; '
+        'border:1px solid #d1d5db; border-radius:10px; text-decoration:none; '
+        f'font-weight:600; font-size:15px;">{label} ({size_mb:.2f} MB)</a>'
+    )
 
 SAVED_API_KEY = get_secret_value("TYPHOON_API_KEY", "")
 
@@ -144,11 +149,7 @@ if APP_PASSWORD:
 else:
     st.title("📄 PDF ⇄ รูปภาพ (Cloud & Local)")
 
-# ==========================================
-# ตัวควบคุม Rate Limit (ป้องกัน Error 429)
-# ==========================================
 class RateLimiter:
-    """ควบคุมจังหวะการยิง API ไม่ให้เกินโควตาต่อนาที"""
     def __init__(self, max_per_minute=18):
         self.min_interval = 60.0 / max(1, max_per_minute)
         self.lock = threading.Lock()
@@ -162,9 +163,6 @@ class RateLimiter:
                 time.sleep(self.min_interval - elapsed)
             self.last_call = time.monotonic()
 
-# ==========================================
-# ฟังก์ชันช่วยเหลือ (Helper Functions)
-# ==========================================
 def parse_page_ranges(range_str, max_pages):
     pages = set()
     if not range_str.strip():
@@ -210,7 +208,6 @@ def get_thai_font_path():
     return None
 
 def optimize_image_for_ocr(img_bytes, max_side=1600):
-    """ย่อขนาดภาพถ่ายความละเอียดสูงให้พอเหมาะสำหรับ OCR"""
     img = Image.open(io.BytesIO(img_bytes))
     if img.mode in ("RGBA", "P"):
         bg = Image.new("RGB", img.size, (255, 255, 255))
@@ -232,7 +229,6 @@ def optimize_image_for_ocr(img_bytes, max_side=1600):
     return buf.getvalue()
 
 def typhoon_ocr_worker(task_data):
-    """รัน OCR รองรับทั้ง Typhoon Cloud API และ Local Ollama Server"""
     idx, filename, ocr_img_bytes, api_key, base_url, model_name, rate_limiter = task_data
     client = OpenAI(
         api_key=api_key if api_key else "ollama",
@@ -301,14 +297,121 @@ def create_word_document(extracted_texts):
     doc.save(docx_buffer)
     return docx_buffer.getvalue()
 
-# ==========================================
-# แท็บเมนูหลัก
-# ==========================================
+@st.fragment
+def render_pdf_to_img_downloads(res1):
+    st.success(f"แปลงไฟล์เสร็จสมบูรณ์! ({res1['count']} หน้า)")
+    if res1["count"] == 1:
+        fname, fbytes = res1["previews"][0]
+        mime = f"image/{'png' if res1['img_format'] == 'PNG' else 'jpeg'}"
+        st.download_button(
+            label=f"⬇️ ดาวน์โหลดรูปภาพ ({fname})",
+            data=fbytes,
+            file_name=fname,
+            mime=mime,
+            key="dl_single_img",
+        )
+        if len(fbytes) <= 25 * 1024 * 1024:
+            st.markdown(
+                make_mobile_download_link(
+                    fbytes, fname, mime, "📲 ดาวน์โหลดสำรอง (สำหรับมือถือ/In-App Browser)"
+                ),
+                unsafe_allow_html=True,
+            )
+    else:
+        st.download_button(
+            label=f"⬇️ ดาวน์โหลดทั้งหมดเป็น ZIP ({res1['count']} รูป)",
+            data=res1["zip_bytes"],
+            file_name="converted_images.zip",
+            mime="application/zip",
+            key="dl_zip_imgs",
+        )
+        if len(res1["zip_bytes"]) <= 25 * 1024 * 1024:
+            st.markdown(
+                make_mobile_download_link(
+                    res1["zip_bytes"],
+                    "converted_images.zip",
+                    "application/zip",
+                    "📲 ดาวน์โหลด ZIP สำรอง (สำหรับมือถือ/In-App Browser)",
+                ),
+                unsafe_allow_html=True,
+            )
+
+    with st.expander("🖼️ ดูตัวอย่างรูปภาพ (สูงสุด 3 หน้าแรก)", expanded=True):
+        for fname, fbytes in res1["previews"]:
+            st.image(fbytes, caption=fname, use_container_width=True)
+
+@st.fragment
+def render_img_to_pdf_downloads(res2):
+    st.success(f"สร้างเอกสารเสร็จสมบูรณ์! ({res2['page_count']} หน้า)")
+    st.markdown("#### ⬇️ ดาวน์โหลดไฟล์ผลลัพธ์")
+
+    pdf_name = f"{res2['base_name']}.pdf"
+    st.download_button(
+        label=f"📕 ดาวน์โหลด PDF ({pdf_name})",
+        data=res2["pdf_bytes"],
+        file_name=pdf_name,
+        mime="application/pdf",
+        key="dl_ocr_pdf",
+    )
+
+    if res2["docx_bytes"] is not None:
+        docx_name = f"{res2['base_name']}.docx"
+        st.download_button(
+            label=f"📘 ดาวน์โหลด Word ({docx_name})",
+            data=res2["docx_bytes"],
+            file_name=docx_name,
+            mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            key="dl_ocr_docx",
+        )
+
+    if res2["txt_bytes"] is not None:
+        txt_name = f"{res2['base_name']}.txt"
+        st.download_button(
+            label=f"📄 ดาวน์โหลด Text ({txt_name})",
+            data=res2["txt_bytes"],
+            file_name=txt_name,
+            mime="text/plain",
+            key="dl_ocr_txt",
+        )
+
+    with st.expander("📲 ปุ่มดาวน์โหลดสำรอง (หากกดปุ่มด้านบนในมือถือแล้วไม่โหลด)"):
+        st.caption("แนะนำให้เปิดผ่าน Safari หรือ Google Chrome โดยตรงหากเปิดจากลิงก์ใน LINE")
+        if len(res2["pdf_bytes"]) <= 25 * 1024 * 1024:
+            st.markdown(
+                make_mobile_download_link(
+                    res2["pdf_bytes"], pdf_name, "application/pdf", f"📕 โหลดสำรอง: {pdf_name}"
+                ),
+                unsafe_allow_html=True,
+            )
+        if res2["docx_bytes"] is not None and len(res2["docx_bytes"]) <= 25 * 1024 * 1024:
+            st.markdown(
+                make_mobile_download_link(
+                    res2["docx_bytes"],
+                    f"{res2['base_name']}.docx",
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    f"📘 โหลดสำรอง: {res2['base_name']}.docx",
+                ),
+                unsafe_allow_html=True,
+            )
+        if res2["txt_bytes"] is not None:
+            st.markdown(
+                make_mobile_download_link(
+                    res2["txt_bytes"],
+                    f"{res2['base_name']}.txt",
+                    "text/plain",
+                    f"📄 โหลดสำรอง: {res2['base_name']}.txt",
+                ),
+                unsafe_allow_html=True,
+            )
+
+    if res2["extracted_texts"]:
+        with st.expander("📝 ตรวจสอบข้อความที่อ่านได้"):
+            for page_num, text in res2["extracted_texts"]:
+                st.markdown(f"**--- หน้าที่ {page_num} ---**")
+                st.text(text if text else "(ไม่พบข้อความในหน้านี้)")
+
 tab1, tab2 = st.tabs(["🖼️ PDF → รูปภาพ", "📑 รูปภาพ → PDF/Word"])
 
-# ------------------------------------------
-# แท็บที่ 1: แปลง PDF เป็น รูปภาพ
-# ------------------------------------------
 with tab1:
     st.subheader("แปลงไฟล์ PDF เป็นรูปภาพ")
     uploaded_pdf = st.file_uploader(
@@ -394,32 +497,8 @@ with tab1:
 
     res1 = st.session_state.get("pdf_to_img_result")
     if res1 is not None:
-        st.success(f"แปลงไฟล์เสร็จสมบูรณ์! ({res1['count']} หน้า)")
-        if res1["count"] == 1:
-            fname, fbytes = res1["previews"][0]
-            st.download_button(
-                label=f"⬇️ ดาวน์โหลดรูปภาพ ({fname})",
-                data=fbytes,
-                file_name=fname,
-                mime=f"image/{'png' if res1['img_format'] == 'PNG' else 'jpeg'}",
-                key="dl_single_img",
-            )
-        else:
-            st.download_button(
-                label=f"⬇️ ดาวน์โหลดทั้งหมดเป็น ZIP ({res1['count']} รูป)",
-                data=res1["zip_bytes"],
-                file_name="converted_images.zip",
-                mime="application/zip",
-                key="dl_zip_imgs",
-            )
+        render_pdf_to_img_downloads(res1)
 
-        with st.expander("🖼️ ดูตัวอย่างรูปภาพ (สูงสุด 3 หน้าแรก)", expanded=True):
-            for fname, fbytes in res1["previews"]:
-                st.image(fbytes, caption=fname, use_container_width=True)
-
-# ------------------------------------------
-# แท็บที่ 2: แปลง รูปภาพ เป็น PDF / Word (รองรับทั้ง Cloud และ Local Ollama)
-# ------------------------------------------
 with tab2:
     st.subheader("รวมรูปภาพเป็น PDF / Word")
 
@@ -427,8 +506,8 @@ with tab2:
         ocr_engine_mode = st.radio(
             "เลือกรูปแบบการประมวลผล OCR",
             [
-                "Typhoon Cloud API (ออนไลน์)",
                 "Local Ollama บนเครื่องนี้ (ออฟไลน์ 100% / ไม่จำกัดหน้า)",
+                "Typhoon Cloud API (ออนไลน์)",
             ],
         )
 
@@ -448,7 +527,6 @@ with tab2:
                 min_value=5,
                 max_value=60,
                 value=18,
-                help="Free API จำกัด 20 ครั้ง/นาที",
             )
             max_workers = st.slider(
                 "จำนวนหน้าที่ส่งพร้อมกัน",
@@ -463,14 +541,14 @@ with tab2:
             )
             active_api_key = "ollama"
             model_name = st.text_input(
-                "ชื่อโมเดลใน Ollama", value="scb10x/typhoon-ocr1.5-3b:latest"
+                "ชื่อโมเดลใน Ollama", value="scb10x/typhoon-ocr1.5-3b"
             )
             rpm_limit = 999
             max_workers = st.slider(
-                "จำนวนหน้าที่ประมวลผลพร้อมกัน (ขึ้นอยู่กับความแรงการ์ดจอ/CPU)",
+                "จำนวนหน้าที่ประมวลผลพร้อมกัน",
                 min_value=1,
                 max_value=4,
-                value=1,
+                value=2,
             )
             use_rate_limiter = False
 
@@ -518,9 +596,8 @@ with tab2:
         base_filename = st.text_input(
             "ตั้งชื่อไฟล์ผลลัพธ์ (ไม่ต้องใส่นามสกุล)", value="typhoon_thai_doc"
         )
-        clean_base = re.sub(r"\.(pdf|docx|txt)$", "", base_filename.strip(), flags=re.I)
-        if not clean_base:
-            clean_base = "typhoon_thai_doc"
+        raw_clean = re.sub(r"\.(pdf|docx|txt)$", "", base_filename.strip(), flags=re.I)
+        clean_base = sanitize_filename(raw_clean, "typhoon_thai_doc")
 
         if st.button("🚀 เริ่มแปลงไฟล์", type="primary"):
             if (
@@ -650,37 +727,4 @@ with tab2:
 
     res2 = st.session_state.get("img_to_pdf_result")
     if res2 is not None:
-        st.success(f"สร้างเอกสารเสร็จสมบูรณ์! ({res2['page_count']} หน้า)")
-        st.markdown("#### ⬇️ ดาวน์โหลดไฟล์ผลลัพธ์")
-
-        st.download_button(
-            label=f"📕 ดาวน์โหลด PDF ({res2['base_name']}.pdf)",
-            data=res2["pdf_bytes"],
-            file_name=f"{res2['base_name']}.pdf",
-            mime="application/pdf",
-            key="dl_ocr_pdf",
-        )
-
-        if res2["docx_bytes"] is not None:
-            st.download_button(
-                label=f"📘 ดาวน์โหลด Word ({res2['base_name']}.docx)",
-                data=res2["docx_bytes"],
-                file_name=f"{res2['base_name']}.docx",
-                mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                key="dl_ocr_docx",
-            )
-
-        if res2["txt_bytes"] is not None:
-            st.download_button(
-                label=f"📄 ดาวน์โหลด Text ({res2['base_name']}.txt)",
-                data=res2["txt_bytes"],
-                file_name=f"{res2['base_name']}.txt",
-                mime="text/plain",
-                key="dl_ocr_txt",
-            )
-
-        if res2["extracted_texts"]:
-            with st.expander("📝 ตรวจสอบข้อความที่อ่านได้"):
-                for page_num, text in res2["extracted_texts"]:
-                    st.markdown(f"**--- หน้าที่ {page_num} ---**")
-                    st.text(text if text else "(ไม่พบข้อความในหน้านี้)")
+        render_img_to_pdf_downloads(res2)
